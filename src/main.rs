@@ -168,6 +168,10 @@ async fn main() {
             }
 
             let query = cli.query.join(" ");
+            if query.trim().is_empty() {
+                eprintln!("{}: provide a non-empty search query", "error".red().bold());
+                std::process::exit(1);
+            }
             let policy = merge::CachePolicy {
                 fresh_secs: cli.fresh_ttl,
                 stale_secs: cli.stale_ttl,

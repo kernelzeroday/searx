@@ -142,7 +142,11 @@ pub fn print_instance_list(instances: &[InstanceInfo]) {
         let latency = inst.avg_latency_ms
             .map(|ms| format!("{ms}ms"))
             .unwrap_or_else(|| "—".into());
-        let error = inst.last_error.as_deref().unwrap_or("—");
+        let raw_error = inst.last_error.as_deref().unwrap_or("—");
+        let error = raw_error
+            .strip_prefix(&inst.url)
+            .and_then(|s| s.strip_prefix(": "))
+            .unwrap_or(raw_error);
         let error_display = truncate(error, 25);
 
         println!(
@@ -171,11 +175,11 @@ pub fn print_cache_list(entries: &[CacheSummary], stats: &CacheStats) {
     println!();
 
     println!(
-        "{:<40} {:<12} {:>4} {:>6} {:>8}",
+        "{:<40} {:<12} {:>4} {:>7} {:>8}",
         "QUERY".bold(),
         "CATEGORIES".bold(),
         "PAGE".bold(),
-        "HITS".bold(),
+        "RESULTS".bold(),
         "AGE".bold(),
     );
     println!("{}", "─".repeat(75).dimmed());
@@ -183,7 +187,7 @@ pub fn print_cache_list(entries: &[CacheSummary], stats: &CacheStats) {
     for e in entries {
         let query_display = truncate(&e.query, 38);
         println!(
-            "{:<40} {:<12} {:>4} {:>6} {:>8}",
+            "{:<40} {:<12} {:>4} {:>7} {:>8}",
             query_display,
             e.categories,
             e.page,
