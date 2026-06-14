@@ -1,7 +1,9 @@
-use crate::db::InstanceInfo;
+use crate::db::{CacheStats, CacheSummary, InstanceInfo};
 use crate::merge::MergedResult;
 use colored::Colorize;
 use std::io::{IsTerminal, Write, stderr};
+use std::sync::OnceLock;
+use std::time::Instant;
 
 pub fn html_to_text(html: &str) -> String {
     html.replace("<b>", "")
@@ -10,14 +12,31 @@ pub fn html_to_text(html: &str) -> String {
         .replace("</em>", "")
         .replace("<strong>", "")
         .replace("</strong>", "")
+        .replace("<span>", "")
+        .replace("</span>", "")
+        .replace("<p>", "")
+        .replace("</p>", " ")
         .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#x27;", "'")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ")
         .replace("<br>", " ")
         .replace("<br/>", " ")
         .replace("<br />", " ")
+}
+
+fn truncate(s: &str, max_chars: usize) -> String {
+    let mut end = 0;
+    for (i, (idx, _)) in s.char_indices().enumerate() {
+        if i >= max_chars {
+            return format!("{}...", &s[..end]);
+        }
+        end = idx;
+    }
+    s.to_string()
 }
 
 const SPINNER: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -77,12 +96,8 @@ pub fn print_results(results: &[MergedResult], limit: usize) {
         println!("  {}", r.url.blue().underline());
         if !r.content.is_empty() {
             let snippet = html_to_text(&r.content);
-            let truncated = if snippet.len() > 200 {
-                format!("{}...", &snippet[..200])
-            } else {
-                snippet
-            };
-            println!("  {}", truncated.dimmed());
+            let display = truncate(&snippet, 200);
+            println!("  {}", display.dimmed());
         }
         let mut meta = Vec::new();
         if r.source_count > 1 {
@@ -98,9 +113,13 @@ pub fn print_results(results: &[MergedResult], limit: usize) {
     }
 }
 
-pub fn print_results_cached(results: &[MergedResult], limit: usize) {
-    eprintln!("{}", "(cached)".dimmed());
+pub fn print_results_with_label(results: &[MergedResult], limit: usize, label: &str) {
+    eprintln!("{}", format!("({})", label).dimmed());
     print_results(results, limit);
+}
+
+pub fn print_json(results: &[MergedResult]) {
+    println!("{}", serde_json::to_string_pretty(results).unwrap());
 }
 
 pub fn print_instance_list(instances: &[InstanceInfo]) {
@@ -124,11 +143,7 @@ pub fn print_instance_list(instances: &[InstanceInfo]) {
             .map(|ms| format!("{ms}ms"))
             .unwrap_or_else(|| "—".into());
         let error = inst.last_error.as_deref().unwrap_or("—");
-        let error_display = if error.len() > 25 {
-            format!("{}...", &error[..25])
-        } else {
-            error.to_string()
-        };
+        let error_display = truncate(error, 25);
 
         println!(
             "{:<45} {:>5} {:>5} {:>8}  {}",
@@ -141,8 +156,66 @@ pub fn print_instance_list(instances: &[InstanceInfo]) {
     }
 }
 
-use std::sync::OnceLock;
-use std::time::Instant;
+pub fn print_cache_list(entries: &[CacheSummary], stats: &CacheStats) {
+    if entries.is_empty() {
+        println!("{}", "Cache is empty.".yellow());
+        return;
+    }
+
+    println!(
+        "{} — {} entries, {}",
+        "Result Cache".bold(),
+        stats.entry_count,
+        format_bytes(stats.db_size_bytes),
+    );
+    println!();
+
+    println!(
+        "{:<40} {:<12} {:>4} {:>6} {:>8}",
+        "QUERY".bold(),
+        "CATEGORIES".bold(),
+        "PAGE".bold(),
+        "HITS".bold(),
+        "AGE".bold(),
+    );
+    println!("{}", "─".repeat(75).dimmed());
+
+    for e in entries {
+        let query_display = truncate(&e.query, 38);
+        println!(
+            "{:<40} {:<12} {:>4} {:>6} {:>8}",
+            query_display,
+            e.categories,
+            e.page,
+            e.result_count,
+            format_duration(e.age_secs),
+        );
+    }
+}
+
+pub fn format_duration(secs: i64) -> String {
+    if secs < 0 {
+        "0s".to_string()
+    } else if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86400 {
+        format!("{}h", secs / 3600)
+    } else {
+        format!("{}d", secs / 86400)
+    }
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes}B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1}KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1}MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
 
 static VERBOSE_START: OnceLock<Instant> = OnceLock::new();
 

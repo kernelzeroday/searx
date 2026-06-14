@@ -58,6 +58,29 @@ pub struct Stats {
     pub total_results: u64,
     pub total_instance_queries: u64,
     pub total_cache_hits: u64,
+    pub total_stale_hits: u64,
+}
+
+pub struct CacheEntry {
+    pub results: Vec<MergedResult>,
+    pub created_at: i64,
+    pub age_secs: i64,
+}
+
+pub struct CacheSummary {
+    pub query: String,
+    pub categories: String,
+    pub page: i32,
+    pub result_count: i32,
+    pub age_secs: i64,
+}
+
+pub struct CacheStats {
+    pub entry_count: u64,
+    pub total_results: u64,
+    pub db_size_bytes: u64,
+    pub oldest_entry_secs: Option<i64>,
+    pub newest_entry_secs: Option<i64>,
 }
 
 impl Db {
@@ -89,6 +112,7 @@ impl Db {
                 page INTEGER NOT NULL,
                 results_json TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
+                result_count INTEGER DEFAULT 0,
                 PRIMARY KEY (query, categories, page)
             );
 
@@ -97,7 +121,8 @@ impl Db {
                 total_searches INTEGER DEFAULT 0,
                 total_results INTEGER DEFAULT 0,
                 total_instance_queries INTEGER DEFAULT 0,
-                total_cache_hits INTEGER DEFAULT 0
+                total_cache_hits INTEGER DEFAULT 0,
+                total_stale_hits INTEGER DEFAULT 0
             );
             INSERT OR IGNORE INTO stats (id) VALUES (1);
 
@@ -108,6 +133,10 @@ impl Db {
                 message TEXT NOT NULL
             );"
         ).expect("failed to create schema");
+
+        // migrations for existing databases
+        conn.execute("ALTER TABLE cache ADD COLUMN result_count INTEGER DEFAULT 0", []).ok();
+        conn.execute("ALTER TABLE stats ADD COLUMN total_stale_hits INTEGER DEFAULT 0", []).ok();
 
         let db = Db { conn };
         db.seed_fallback();
@@ -134,7 +163,7 @@ impl Db {
         let n: i64 = self.conn
             .query_row("SELECT total_searches FROM stats WHERE id = 1", [], |r| r.get(0))
             .unwrap_or(0);
-        if n % 10 == 0 {
+        if n > 0 && n % 50 == 0 {
             self.cleanup();
         }
     }
@@ -217,41 +246,110 @@ impl Db {
         ).ok();
     }
 
-    pub fn cache_get(&self, query: &str, categories: &str, page: u32, max_age_secs: i64) -> Option<Vec<MergedResult>> {
-        let cutoff = now() - max_age_secs;
-        let json: String = self.conn.query_row(
-            "SELECT results_json FROM cache
-             WHERE query = ?1 AND categories = ?2 AND page = ?3 AND created_at > ?4",
-            params![query, categories, page as i64, cutoff],
-            |row| row.get(0),
+    pub fn cache_load(&self, query: &str, categories: &str, page: u32) -> Option<CacheEntry> {
+        let (json, created_at): (String, i64) = self.conn.query_row(
+            "SELECT results_json, created_at FROM cache
+             WHERE query = ?1 AND categories = ?2 AND page = ?3",
+            params![query, categories, page as i64],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         ).ok()?;
-        serde_json::from_str(&json).ok()
+        let results: Vec<MergedResult> = serde_json::from_str(&json).ok()?;
+        let age_secs = now() - created_at;
+        Some(CacheEntry { results, created_at, age_secs })
     }
 
     pub fn cache_put(&self, query: &str, categories: &str, page: u32, results: &[MergedResult]) {
         let json = serde_json::to_string(results).unwrap();
+        let count = results.len() as i64;
         self.conn.execute(
-            "INSERT OR REPLACE INTO cache (query, categories, page, results_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![query, categories, page as i64, json, now()],
+            "INSERT OR REPLACE INTO cache (query, categories, page, results_json, created_at, result_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![query, categories, page as i64, json, now(), count],
         ).ok();
     }
 
-    pub fn bump_stats(&self, searches: u64, results: u64, queries: u64, cache_hits: u64) {
+    pub fn cache_list(&self) -> Vec<CacheSummary> {
+        let mut stmt = self.conn
+            .prepare(
+                "SELECT query, categories, page, result_count, created_at
+                 FROM cache ORDER BY created_at DESC"
+            )
+            .unwrap();
+
+        let n = now();
+        stmt.query_map([], |row| {
+            let created_at: i64 = row.get(4)?;
+            Ok(CacheSummary {
+                query: row.get(0)?,
+                categories: row.get(1)?,
+                page: row.get(2)?,
+                result_count: row.get(3)?,
+                age_secs: n - created_at,
+            })
+        })
+        .unwrap()
+        .filter_map(|r| r.ok())
+        .collect()
+    }
+
+    pub fn cache_clear_all(&self) -> usize {
+        self.conn.execute("DELETE FROM cache", []).unwrap_or(0)
+    }
+
+    pub fn cache_clear_query(&self, query: &str) -> usize {
+        self.conn.execute("DELETE FROM cache WHERE query = ?1", params![query]).unwrap_or(0)
+    }
+
+    pub fn cache_stats(&self) -> CacheStats {
+        let entry_count: u64 = self.conn
+            .query_row("SELECT COUNT(*) FROM cache", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0) as u64;
+
+        let total_results: u64 = self.conn
+            .query_row("SELECT COALESCE(SUM(result_count), 0) FROM cache", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0) as u64;
+
+        let page_count: u64 = self.conn
+            .query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0) as u64;
+        let page_size: u64 = self.conn
+            .query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(4096) as u64;
+        let db_size_bytes = page_count * page_size;
+
+        let n = now();
+        let oldest: Option<i64> = self.conn
+            .query_row("SELECT MIN(created_at) FROM cache", [], |r| r.get(0))
+            .unwrap_or(None);
+        let newest: Option<i64> = self.conn
+            .query_row("SELECT MAX(created_at) FROM cache", [], |r| r.get(0))
+            .unwrap_or(None);
+
+        CacheStats {
+            entry_count,
+            total_results,
+            db_size_bytes,
+            oldest_entry_secs: oldest.map(|t| n - t),
+            newest_entry_secs: newest.map(|t| n - t),
+        }
+    }
+
+    pub fn bump_stats(&self, searches: u64, results: u64, queries: u64, cache_hits: u64, stale_hits: u64) {
         self.conn.execute(
             "UPDATE stats SET
                 total_searches = total_searches + ?1,
                 total_results = total_results + ?2,
                 total_instance_queries = total_instance_queries + ?3,
-                total_cache_hits = total_cache_hits + ?4
+                total_cache_hits = total_cache_hits + ?4,
+                total_stale_hits = total_stale_hits + ?5
              WHERE id = 1",
-            params![searches as i64, results as i64, queries as i64, cache_hits as i64],
+            params![searches as i64, results as i64, queries as i64, cache_hits as i64, stale_hits as i64],
         ).ok();
     }
 
     pub fn stats(&self) -> Stats {
         self.conn.query_row(
-            "SELECT total_searches, total_results, total_instance_queries, total_cache_hits
+            "SELECT total_searches, total_results, total_instance_queries, total_cache_hits, total_stale_hits
              FROM stats WHERE id = 1",
             [],
             |row| Ok(Stats {
@@ -259,6 +357,7 @@ impl Db {
                 total_results: row.get::<_, i64>(1)? as u64,
                 total_instance_queries: row.get::<_, i64>(2)? as u64,
                 total_cache_hits: row.get::<_, i64>(3)? as u64,
+                total_stale_hits: row.get::<_, i64>(4)? as u64,
             }),
         ).unwrap_or_default()
     }

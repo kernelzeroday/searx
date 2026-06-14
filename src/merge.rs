@@ -3,6 +3,7 @@ use crate::db::Db;
 use crate::display;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::time::Duration;
 use tokio::task::JoinSet;
 use url::Url;
 
@@ -18,7 +19,26 @@ pub struct MergedResult {
 
 pub struct SearchOutput {
     pub results: Vec<MergedResult>,
-    pub from_cache: bool,
+    pub source: ResultSource,
+}
+
+pub enum ResultSource {
+    CacheFresh,
+    CacheStaleTimeout,
+    NetworkWithCache,
+    NetworkOnly,
+}
+
+pub struct CachePolicy {
+    pub fresh_secs: i64,
+    pub stale_secs: i64,
+    pub race_ms: u64,
+}
+
+impl Default for CachePolicy {
+    fn default() -> Self {
+        CachePolicy { fresh_secs: 60, stale_secs: 600, race_ms: 500 }
+    }
 }
 
 fn normalize_url(raw: &str) -> String {
@@ -63,24 +83,95 @@ pub async fn search(
     fanout: usize,
     verbose: bool,
     no_cache: bool,
+    policy: &CachePolicy,
 ) -> SearchOutput {
-    if !no_cache {
-        if let Some(cached) = db.cache_get(query, categories, page, 300) {
-            db.bump_stats(1, 0, 0, 1);
+    let cached = if !no_cache { db.cache_load(query, categories, page) } else { None };
+
+    match &cached {
+        Some(entry) if entry.age_secs < policy.fresh_secs => {
+            db.bump_stats(1, 0, 0, 1, 0);
             if verbose {
-                display::verbose(&format!("cache hit for \"{query}\""));
-                db.log("info", &format!("cache hit: {query}"));
+                display::verbose(&format!(
+                    "tier 1 (fresh cache, {}s old) for \"{query}\"",
+                    entry.age_secs
+                ));
+                db.log("info", &format!("cache fresh: {query}"));
             }
-            return SearchOutput { results: cached, from_cache: true };
+            return SearchOutput {
+                results: entry.results.clone(),
+                source: ResultSource::CacheFresh,
+            };
+        }
+
+        Some(entry) if entry.age_secs < policy.stale_secs => {
+            if verbose {
+                display::verbose(&format!(
+                    "tier 2 (stale cache, {}s old) — racing network vs {}ms timeout",
+                    entry.age_secs, policy.race_ms
+                ));
+            }
+
+            let network_fut = do_network_fetch(client, db, query, page, categories, fanout, verbose);
+
+            match tokio::time::timeout(Duration::from_millis(policy.race_ms), network_fut).await {
+                Ok(net) => {
+                    if verbose {
+                        display::verbose("network won the race — merging with cache");
+                    }
+                    let merged = merge_cached_into_fresh(&net.results, &entry.results);
+                    db.cache_put(query, categories, page, &merged);
+                    db.bump_stats(1, merged.len() as u64, net.queries, 0, 0);
+                    SearchOutput { results: merged, source: ResultSource::NetworkWithCache }
+                }
+                Err(_) => {
+                    if verbose {
+                        display::verbose("network too slow — returning stale cache");
+                    }
+                    db.bump_stats(1, 0, 0, 1, 1);
+                    SearchOutput {
+                        results: entry.results.clone(),
+                        source: ResultSource::CacheStaleTimeout,
+                    }
+                }
+            }
+        }
+
+        _ => {
+            if verbose {
+                let reason = if cached.is_some() { "expired cache" } else { "cache miss" };
+                display::verbose(&format!("tier 3 ({reason}) — full network fetch"));
+            }
+
+            let net = do_network_fetch(client, db, query, page, categories, fanout, verbose).await;
+            if !net.results.is_empty() {
+                db.cache_put(query, categories, page, &net.results);
+            }
+            db.bump_stats(1, net.results.len() as u64, net.queries, 0, 0);
+            SearchOutput { results: net.results, source: ResultSource::NetworkOnly }
         }
     }
+}
 
+struct NetworkOutput {
+    results: Vec<MergedResult>,
+    queries: u64,
+}
+
+async fn do_network_fetch(
+    client: &reqwest::Client,
+    db: &Db,
+    query: &str,
+    page: u32,
+    categories: &str,
+    fanout: usize,
+    verbose: bool,
+) -> NetworkOutput {
     let instances = db.pick_instances(fanout);
     if instances.is_empty() {
         if verbose {
             display::verbose("no instances available");
         }
-        return SearchOutput { results: Vec::new(), from_cache: false };
+        return NetworkOutput { results: Vec::new(), queries: 0 };
     }
 
     if verbose {
@@ -168,14 +259,37 @@ pub async fn search(
     set.abort_all();
     progress.finish();
 
-    let merged = dedup_and_rank(all_results, verbose, db);
+    let results = dedup_and_rank(all_results, verbose, db);
+    NetworkOutput { results, queries: total_queries }
+}
 
-    if !merged.is_empty() {
-        db.cache_put(query, categories, page, &merged);
+fn merge_cached_into_fresh(fresh: &[MergedResult], cached: &[MergedResult]) -> Vec<MergedResult> {
+    let mut result_map: HashMap<String, MergedResult> = HashMap::new();
+
+    for r in fresh {
+        let key = normalize_url(&r.url);
+        result_map.insert(key, r.clone());
     }
-    db.bump_stats(1, merged.len() as u64, total_queries, 0);
 
-    SearchOutput { results: merged, from_cache: false }
+    for r in cached {
+        let key = normalize_url(&r.url);
+        if let Some(existing) = result_map.get_mut(&key) {
+            existing.score += 2.0;
+            for e in &r.engines {
+                if !existing.engines.contains(e) {
+                    existing.engines.push(e.clone());
+                }
+            }
+        } else {
+            let mut bonus = r.clone();
+            bonus.score *= 0.5;
+            result_map.insert(key, bonus);
+        }
+    }
+
+    let mut results: Vec<MergedResult> = result_map.into_values().collect();
+    results.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap());
+    results
 }
 
 fn dedup_and_rank(
@@ -208,14 +322,14 @@ fn dedup_and_rank(
                 entry.title = r.title.clone();
             }
 
-            let engine_name = if !r.engines.is_empty() {
+            let engine_names = if !r.engines.is_empty() {
                 r.engines.clone()
             } else if !r.engine.is_empty() {
                 vec![r.engine.clone()]
             } else {
                 vec![]
             };
-            for e in engine_name {
+            for e in engine_names {
                 if !entry.engines.contains(&e) {
                     entry.engines.push(e);
                 }
@@ -227,7 +341,10 @@ fn dedup_and_rank(
         .into_values()
         .map(|e| {
             let avg_pos = e.positions.iter().sum::<f64>() / e.positions.len() as f64;
-            let score = (e.source_count as f64) * 10.0 + (20.0 - avg_pos).max(0.0);
+            let engine_diversity = e.engines.len() as f64;
+            let score = (e.source_count as f64) * 10.0
+                + engine_diversity * 3.0
+                + (20.0 - avg_pos).max(0.0);
             MergedResult {
                 title: e.title,
                 url: e.url,

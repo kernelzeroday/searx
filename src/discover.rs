@@ -3,6 +3,7 @@ use crate::db::Db;
 use crate::display;
 use colored::Colorize;
 use serde::Deserialize;
+use std::io::IsTerminal;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
@@ -69,9 +70,20 @@ pub async fn discover(
         });
     }
 
+    let total = set.len();
     let mut results: Vec<ProbeResult> = Vec::new();
+    let is_tty = std::io::stderr().is_terminal();
     while let Some(Ok(result)) = set.join_next().await {
         results.push(result);
+        if is_tty && total > 1 {
+            let ok = results.iter().filter(|r| r.ok).count();
+            eprint!("\r[{}/{}] {} working so far...   ", results.len(), total, ok);
+            std::io::Write::flush(&mut std::io::stderr()).ok();
+        }
+    }
+    if is_tty && total > 1 {
+        eprint!("\r{}\r", " ".repeat(50));
+        std::io::Write::flush(&mut std::io::stderr()).ok();
     }
 
     results.sort_by(|a, b| {

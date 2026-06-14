@@ -37,6 +37,18 @@ struct Cli {
 
     #[arg(long, help = "Skip result cache")]
     no_cache: bool,
+
+    #[arg(short, long, help = "Output as JSON (for piping to jq, scripts, etc.)")]
+    json: bool,
+
+    #[arg(long, default_value_t = 60, help = "Seconds before cached results are considered stale")]
+    fresh_ttl: i64,
+
+    #[arg(long, default_value_t = 600, help = "Seconds before cached results expire entirely")]
+    stale_ttl: i64,
+
+    #[arg(long, default_value_t = 500, help = "Milliseconds to wait for network before returning stale cache")]
+    race_timeout: u64,
 }
 
 #[derive(Subcommand)]
@@ -54,6 +66,20 @@ enum Command {
     Stats,
     /// Clean up expired cache and old logs, then VACUUM
     Cleanup,
+    /// View and manage the result cache
+    Cache {
+        #[command(subcommand)]
+        action: Option<CacheAction>,
+    },
+}
+
+#[derive(Subcommand)]
+enum CacheAction {
+    /// Clear cached results
+    Clear {
+        /// Clear only results matching this exact query string
+        query: Option<String>,
+    },
 }
 
 #[tokio::main]
@@ -81,14 +107,28 @@ async fn main() {
 
         Some(Command::Stats) => {
             let s = db.stats();
+            let cs = db.cache_stats();
             println!("{}", "Search Statistics".bold());
             println!("  Total searches:     {}", s.total_searches);
             println!("  Total results:      {}", s.total_results);
             println!("  Instance queries:   {}", s.total_instance_queries);
-            println!("  Cache hits:         {}", s.total_cache_hits);
+            println!("  Cache hits:         {} (fresh: {}, stale: {})",
+                s.total_cache_hits,
+                s.total_cache_hits.saturating_sub(s.total_stale_hits),
+                s.total_stale_hits,
+            );
             if s.total_searches > 0 {
                 let hit_rate = (s.total_cache_hits as f64 / s.total_searches as f64) * 100.0;
                 println!("  Cache hit rate:     {:.1}%", hit_rate);
+            }
+            println!();
+            println!("{}", "Cache".bold());
+            println!("  Entries:            {}", cs.entry_count);
+            println!("  Cached results:     {}", cs.total_results);
+            println!("  Database size:      {}", display::format_bytes(cs.db_size_bytes));
+            if let (Some(oldest), Some(newest)) = (cs.oldest_entry_secs, cs.newest_entry_secs) {
+                println!("  Oldest entry:       {} ago", display::format_duration(oldest));
+                println!("  Newest entry:       {} ago", display::format_duration(newest));
             }
         }
 
@@ -98,6 +138,23 @@ async fn main() {
             println!("{} cache expired, logs pruned, database vacuumed", "Done.".green().bold());
         }
 
+        Some(Command::Cache { action }) => {
+            match action {
+                None => {
+                    let entries = db.cache_list();
+                    let stats = db.cache_stats();
+                    display::print_cache_list(&entries, &stats);
+                }
+                Some(CacheAction::Clear { query }) => {
+                    let deleted = match query {
+                        Some(q) => db.cache_clear_query(&q),
+                        None => db.cache_clear_all(),
+                    };
+                    println!("{} cleared {} cache entries", "Done.".green().bold(), deleted);
+                }
+            }
+        }
+
         None => {
             if cli.query.is_empty() {
                 eprintln!("{}: provide a search query", "error".red().bold());
@@ -105,11 +162,17 @@ async fn main() {
                 eprintln!("  searx discover         find SearXNG instances");
                 eprintln!("  searx list             show known instances");
                 eprintln!("  searx stats            show search statistics");
+                eprintln!("  searx cache            view cached results");
                 eprintln!("  searx --help           full usage");
                 std::process::exit(1);
             }
 
             let query = cli.query.join(" ");
+            let policy = merge::CachePolicy {
+                fresh_secs: cli.fresh_ttl,
+                stale_secs: cli.stale_ttl,
+                race_ms: cli.race_timeout,
+            };
 
             if let Some(ref inst) = cli.instance {
                 match client::query_instance(&http, inst, &query, cli.page, &cli.categories).await {
@@ -132,8 +195,12 @@ async fn main() {
                                 score: 0.0,
                             })
                             .collect();
-                        eprintln!("{}", format!("via {} ({}ms)", inst, ir.latency_ms).dimmed());
-                        display::print_results(&merged, cli.number);
+                        if cli.json {
+                            display::print_json(&merged);
+                        } else {
+                            eprintln!("{}", format!("via {} ({}ms)", inst, ir.latency_ms).dimmed());
+                            display::print_results(&merged, cli.number);
+                        }
                     }
                     Err(e) => {
                         eprintln!("{}: {e}", "error".red().bold());
@@ -152,13 +219,24 @@ async fn main() {
                 cli.fanout,
                 cli.verbose,
                 cli.no_cache,
+                &policy,
             )
             .await;
 
-            if output.from_cache {
-                display::print_results_cached(&output.results, cli.number);
+            if cli.json {
+                display::print_json(&output.results);
             } else {
-                display::print_results(&output.results, cli.number);
+                match output.source {
+                    merge::ResultSource::CacheFresh => {
+                        display::print_results_with_label(&output.results, cli.number, "cached");
+                    }
+                    merge::ResultSource::CacheStaleTimeout => {
+                        display::print_results_with_label(&output.results, cli.number, "stale cache — network slow");
+                    }
+                    merge::ResultSource::NetworkWithCache | merge::ResultSource::NetworkOnly => {
+                        display::print_results(&output.results, cli.number);
+                    }
+                }
             }
         }
     }

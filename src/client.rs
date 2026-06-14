@@ -31,6 +31,8 @@ pub struct SearchResult {
     pub engines: Vec<String>,
     #[serde(default)]
     pub positions: Vec<u32>,
+    #[serde(default, alias = "publishedDate")]
+    pub published_date: Option<String>,
 }
 
 pub struct InstanceResult {
